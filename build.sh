@@ -1,5 +1,5 @@
 #!/bin/sh
-# Rebuild the on-drone programs (ARMv5, static) and embed them in the scripts.
+# Rebuild the on-drone program (ARMv5, static) and embed it in slow_spin.py.
 # Needs: pip install ziglang
 set -e
 cd "$(dirname "$0")"
@@ -16,5 +16,4 @@ open(sys.argv[2], "w").write(re.sub(r'PROGRAM = """.*?"""', lambda m: new, src, 
 P
 }
 embed slowspin slow_spin.py
-embed hoverguard hover.py
 rm -r "$out"
