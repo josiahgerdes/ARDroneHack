@@ -20,6 +20,7 @@ FLYING, BOOTSTRAP, WATCHDOG, EMERGENCY = 1 << 0, 1 << 11, 1 << 30, 1 << 31
 MIN_BATTERY = 30     # percent
 MAX_TILT = 20        # degrees
 MAX_HEIGHT = 1500    # mm
+DATA_LIMIT = 1.5     # seconds without flight data before landing
 MIN_READING = 150    # mm; the sensor can't measure much lower
 
 
@@ -27,12 +28,18 @@ class Abort(Exception):
     """A reason to land now."""
 
 
+class NoTakeoff(Exception):
+    """A reason to give up while still on the ground."""
+
+
 class Drone:
     def __init__(self, ip):
         self.ip, self.seq, self.nav_seq = ip, 0, -1
         self.state = self.battery = self.mode = None
         self.height = self.tilt = 0
-        self.nav_time = self.ask_time = 0.0
+        self.nav_time = 0.0      # last full flight data
+        self.contact_time = 0.0  # last packet of any kind
+        self.ask_time = 0.0
         self.nav = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.nav.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.nav.bind(("", 5554))
@@ -70,9 +77,17 @@ class Drone:
                 break
             if addr[0] == self.ip:
                 self.parse(data, now)
-        if now - self.nav_time > 0.3 and now - self.ask_time > 0.2:
-            self.ask_time = now
-            self.send(self.nav, b"\x01\x00\x00\x00", (self.ip, 5554))
+        if now - self.ask_time > 0.3:
+            if now - self.contact_time > 0.5:
+                # Silence: ask for the stream. This restarts it, so never ask while
+                # packets are arriving.
+                self.ask_time = now
+                self.send(self.nav, b"\x01\x00\x00\x00", (self.ip, 5554))
+            elif self.state & BOOTSTRAP or now - self.nav_time > 0.3:
+                # A restarted stream carries no height until it is set up again.
+                self.ask_time = now
+                self.at("CONFIG", '"general:navdata_demo","TRUE"')
+                self.at("CTRL", "0,0")
         if self.state is not None and self.state & WATCHDOG:
             self.at("COMWDG")
 
@@ -80,9 +95,10 @@ class Drone:
         if len(data) < 16:
             return
         magic, state, seq, _ = struct.unpack_from("<IIII", data)
-        if magic != 0x55667788 or (seq <= self.nav_seq and seq > 1):
+        # Skip late packets, but accept a restarted stream, which counts from 1 again.
+        if magic != 0x55667788 or 0 <= self.nav_seq - seq < 5 and seq > 1:
             return
-        self.nav_seq, self.state = seq, state
+        self.nav_seq, self.state, self.contact_time = seq, state, now
         pos = 16
         while pos + 4 <= len(data):
             tag, size = struct.unpack_from("<HH", data, pos)
@@ -106,6 +122,23 @@ class Drone:
         return False
 
 
+def ask_user(d, prompt):
+    """input(), but keeps the drone's connection alive while the person types."""
+    answer = []
+
+    def read():
+        try:
+            answer.append(input(prompt))
+        except EOFError:
+            answer.append("")
+    thread = threading.Thread(target=read, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        d.at("COMWDG")
+        d.tick()
+    return answer[0]
+
+
 def limited(low, high):
     def check(text):
         value = int(text)
@@ -117,11 +150,7 @@ def limited(low, high):
 
 def preflight(d):
     """Everything here happens on the ground. Exits if anything is wrong."""
-    def configure():
-        if d.state is not None and (d.state & BOOTSTRAP or d.battery is None):
-            d.at("CONFIG", '"general:navdata_demo","TRUE"')
-            d.at("CTRL", "0,0")
-    if not d.wait(lambda: d.battery is not None, 10, configure):
+    if not d.wait(lambda: d.battery is not None, 10):
         sys.exit("No flight data. Replug the battery, wait a minute, rejoin the WiFi, try again.")
     if d.state & FLYING:
         sys.exit("The drone reports it is already flying. Stopping here.")
@@ -139,7 +168,7 @@ def fly(d, target, seconds, stop):
             raise Abort("you asked it to")
         if d.state & EMERGENCY:
             raise Abort("the drone cut its motors (emergency)")
-        if now - d.nav_time > 0.7:
+        if now - d.nav_time > DATA_LIMIT:
             raise Abort("flight data stopped")
         if d.tilt > MAX_TILT:
             raise Abort("it tilted too far")
@@ -148,13 +177,21 @@ def fly(d, target, seconds, stop):
         if airborne and not d.state & FLYING:
             raise Abort("it is no longer flying")
 
-    # Fresh data is required before the rotors may start.
-    d.nav_time = 0
-    if not d.wait(lambda: d.nav_time > 0, 3):
-        raise Abort("the drone stopped answering before takeoff")
+    # On the ground: calibrate level, then insist on a second of steady data.
     d.at("FTRIM")
-    for _ in range(10):
-        check(airborne=False)
+    begin = steady = time.time()
+    while time.time() - steady < 1:
+        now = time.time()
+        if stop.is_set():
+            raise NoTakeoff("you asked it to stop")
+        if now - begin > 8:
+            raise NoTakeoff("flight data isn't steady (last packet %.1f s ago, last height "
+                            "data %.1f s ago, state %08x)"
+                            % (now - d.contact_time, now - d.nav_time, d.state))
+        if d.state & EMERGENCY:
+            raise NoTakeoff("the drone is in emergency mode; replug the battery")
+        if now - d.nav_time > 0.3:
+            steady = now
         d.ref(LAND)
         d.tick()
 
@@ -184,8 +221,8 @@ def fly(d, target, seconds, stop):
             raise Abort("no usable height reading")
         # Correct beyond 6 cm, stop correcting within 2.5 cm.
         moving = abs(error) > (25 if moving else 60)
-        if d.height < MIN_READING:
-            speed = 0  # never climb on a reading we don't trust
+        if d.height < MIN_READING or now - d.nav_time > 0.3:
+            speed = 0  # hold still rather than act on a missing or old reading
         else:
             speed = max(-0.3, min(0.15, error / 1000)) if moving else 0
         d.ref(TAKEOFF)
@@ -210,11 +247,11 @@ def land(d, cut):
     while time.time() < end:
         d.ref(CUT if cut.is_set() and not d.state & EMERGENCY else LAND)
         d.tick()
-        down = time.time() - d.nav_time < 0.5 and not d.state & FLYING
+        down = time.time() - d.contact_time < 0.5 and not d.state & FLYING
         since = (since or time.time()) if down else None
         if since and time.time() - since > 1:
             return True
-        if not warned and time.time() - d.nav_time > 2:
+        if not warned and time.time() - d.contact_time > 2:
             warned = True
             print("NO CONTACT with the drone. Still sending the landing command.")
             print("Stay clear and check your phone is on the drone's WiFi.")
@@ -234,7 +271,7 @@ def main():
     print("Flat floor, 2 m clear all round, nobody near, nothing tied to the drone?")
     print("In the air: Enter or Ctrl+C lands. Ctrl+C twice cuts the motors (it drops).")
     print("There is no fail-safe on the drone: if the WiFi drops, it may stay in the air.")
-    if input("Type FLY to take off: ").strip() != "FLY":
+    if ask_user(d, "Type FLY to take off: ").strip() != "FLY":
         sys.exit("Cancelled.")
 
     stop, cut = threading.Event(), threading.Event()
@@ -251,6 +288,11 @@ def main():
     try:
         fly(d, a.height * 10, a.seconds, stop)
         print("Time's up. Landing.")
+    except NoTakeoff as why:
+        for _ in range(10):
+            d.ref(LAND)
+            d.tick()
+        sys.exit("Not taking off: %s." % why)
     except Abort as why:
         print("Landing: %s." % why)
     except Exception as err:  # a bug must still end in a landing

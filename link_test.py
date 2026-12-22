@@ -8,9 +8,7 @@ import socket
 import sys
 import time
 
-from hover import BOOTSTRAP, Drone
-
-LIMIT = 0.7  # hover.py lands after this many seconds without flight data
+from hover import DATA_LIMIT, Drone
 
 
 def network_error(ip):
@@ -28,11 +26,7 @@ def main():
     d = Drone("192.168.1.1")
 
     def keep_alive():
-        if d.state is not None and (d.state & BOOTSTRAP or d.battery is None):
-            d.at("CONFIG", '"general:navdata_demo","TRUE"')
-            d.at("CTRL", "0,0")
-        else:
-            d.at("COMWDG")
+        d.at("COMWDG")
 
     if not d.wait(lambda: d.battery is not None, 15, keep_alive):
         sys.exit("No answer from the drone. Phone error: %s" % network_error(d.ip))
@@ -50,7 +44,7 @@ def main():
             if lost:
                 print("  %3d s: back after %.1f s" % (now - start, gap))
             last, lost = d.nav_time, False
-        elif gap > LIMIT and not lost:
+        elif gap > DATA_LIMIT and not lost:
             lost, drops = True, drops + 1
             error = network_error(d.ip)
             print("  %3d s: LOST. Phone error: %s" % (now - start, error))
