@@ -1,6 +1,7 @@
-/* slowspin - runs on the AR.Drone 1.0 and turns all four motors slowly.
+/* slowspin - runs on the AR.Drone 1.0 and turns its motors slowly.
  *
- * Usage: slowspin <throttle 1-120> <seconds 1-10> <kick 0|1>
+ * Usage: slowspin <throttle 1-120> <seconds 1-10> <kick 0|1> <motor 0-4>
+ * Motor 0 means all; 1-4 are front left, front right, rear right, rear left.
  * The limits live here, on the drone, so losing WiFi can't leave it running.
  * Motor protocol documented by Hugo Perquin's motorboard.c (blog.perquin.com).
  */
@@ -59,10 +60,12 @@ static int ask(unsigned char cmd, unsigned char *reply, int n)
 }
 
 /* 001aaaaa aaaabbbb bbbbbccc ccccccdd ddddddd0: nine bits per motor */
-static int throttle(unsigned p)
+static int throttle(unsigned p, int motor)
 {
-    unsigned char c[5] = {0x20 | (p >> 4), (p << 4) | (p >> 5), (p << 3) | (p >> 6),
-                          (p << 2) | (p >> 7), p << 1};
+    unsigned a = motor == 0 || motor == 1 ? p : 0, b = motor == 0 || motor == 2 ? p : 0;
+    unsigned d = motor == 0 || motor == 3 ? p : 0, e = motor == 0 || motor == 4 ? p : 0;
+    unsigned char c[5] = {0x20 | (a >> 4), (a << 4) | (b >> 5), (b << 3) | (d >> 6),
+                          (d << 2) | (e >> 7), e << 1};
     return write(fd, c, 5) == 5 ? 0 : -1;
 }
 
@@ -111,14 +114,15 @@ static int setup(void)
 
 int main(int argc, char **argv)
 {
-    int power = argc == 4 ? atoi(argv[1]) : 0, secs = argc == 4 ? atoi(argv[2]) : 0;
-    int kick = argc == 4 && atoi(argv[3]) == 1, i, failed = 0;
+    int power = argc == 5 ? atoi(argv[1]) : 0, secs = argc == 5 ? atoi(argv[2]) : 0;
+    int kick = argc == 5 && atoi(argv[3]) == 1, motor = argc == 5 ? atoi(argv[4]) : -1, i, failed = 0;
     long start, t;
     struct sigaction sa = {0};
 
     setvbuf(stdout, 0, _IONBF, 0);
-    if (power < 1 || power > MAX_THROTTLE || secs < 1 || secs > MAX_SECONDS) {
-        printf("usage: slowspin <throttle 1-%d> <seconds 1-%d> <kick 0|1>\n",
+    if (power < 1 || power > MAX_THROTTLE || secs < 1 || secs > MAX_SECONDS ||
+        motor < 0 || motor > 4) {
+        printf("usage: slowspin <throttle 1-%d> <seconds 1-%d> <kick 0|1> <motor 0-4>\n",
                MAX_THROTTLE, MAX_SECONDS);
         return 2;
     }
@@ -140,11 +144,11 @@ int main(int argc, char **argv)
     while (!stop) {
         t = now_ms() - start;
         if (t < 0 || t >= secs * 1000L) break;
-        if (throttle(kick && t < KICK_MS ? KICK_THROTTLE : power)) { failed = 1; break; }
+        if (throttle(kick && t < KICK_MS ? KICK_THROTTLE : power, motor)) { failed = 1; break; }
         usleep(5000);
     }
     alarm(0);
-    for (i = 0; i < 100; i++) { throttle(0); usleep(5000); }
+    for (i = 0; i < 100; i++) { throttle(0, 0); usleep(5000); }
     tcdrain(fd);
     puts(failed ? "Write error. Stop sent." : stop ? "Stopped early." : "Finished. Motors stopped.");
     return failed;
