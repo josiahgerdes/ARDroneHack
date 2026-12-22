@@ -5,7 +5,7 @@ Parrot's flight software does the balancing; this steers the height using the
 ultrasonic sensor. All the automatic landings run here, on the phone: if the
 phone or WiFi fails in the air, nothing on the drone is known to land it.
 
-Usage: python3 hover.py [--seconds 3-30] [--height 25-80] [--ip IP]
+Usage: python3 hover.py [--seconds 3-30] [--height 25-80] [--spin [1-3]] [--ip IP]
 """
 import argparse
 import signal
@@ -21,6 +21,7 @@ MIN_BATTERY = 30     # percent
 MAX_TILT = 20        # degrees
 MAX_HEIGHT = 1500    # mm
 DATA_LIMIT = 1.5     # seconds without flight data before landing
+TURN_SPEED = 0.3     # fraction of the drone's maximum
 MIN_READING = 150    # mm; the sensor can't measure much lower
 
 
@@ -37,6 +38,7 @@ class Drone:
         self.ip, self.seq, self.nav_seq = ip, 0, -1
         self.state = self.battery = self.mode = None
         self.height = self.tilt = 0
+        self.yaw, self.turned = None, 0.0  # degrees; turned adds up across +/-180
         self.nav_time = 0.0      # last full flight data
         self.contact_time = 0.0  # last packet of any kind
         self.ask_time = 0.0
@@ -61,10 +63,10 @@ class Drone:
     def ref(self, value):
         self.at("REF", str(value))
 
-    def climb(self, speed):
-        """Vertical speed from -1 to 1; 0 means hold position."""
-        bits = struct.unpack("<i", struct.pack("<f", speed))[0]
-        self.at("PCMD", "%d,0,0,%d,0" % (speed != 0, bits))
+    def move(self, climb=0, turn=0):
+        """Climb and turn speeds from -1 to 1; both 0 means hold position."""
+        bits = struct.unpack("<ii", struct.pack("<ff", climb, turn))
+        self.at("PCMD", "%d,0,0,%d,%d" % ((climb != 0 or turn != 0,) + bits))
 
     def tick(self):
         """Wait 30 ms, then read everything the drone has sent."""
@@ -105,9 +107,12 @@ class Drone:
             if size < 4:
                 break
             if tag == 0 and pos + 28 <= len(data):
-                mode, self.battery, pitch, roll, _, self.height = struct.unpack_from(
+                mode, self.battery, pitch, roll, yaw, self.height = struct.unpack_from(
                     "<IIfffi", data, pos + 4)
                 self.mode = mode >> 16
+                if self.yaw is not None:
+                    self.turned += (yaw / 1000 - self.yaw + 180) % 360 - 180
+                self.yaw = yaw / 1000
                 self.tilt = max(abs(pitch), abs(roll)) / 1000
                 self.nav_time = now
             pos += size
@@ -161,7 +166,7 @@ def preflight(d):
         sys.exit("Charge it to at least %d%% first." % MIN_BATTERY)
 
 
-def fly(d, target, seconds, stop):
+def fly(d, target, seconds, turns, stop):
     def check(airborne=True):
         now = time.time()
         if stop.is_set():
@@ -200,7 +205,7 @@ def fly(d, target, seconds, stop):
     while True:
         check(airborne=time.time() - start > 5)
         d.ref(TAKEOFF)
-        d.climb(0)
+        d.move()
         d.tick()
         elapsed = time.time() - start
         if d.state & FLYING and (d.mode == 4 and elapsed > 2 or elapsed > 7):
@@ -212,7 +217,10 @@ def fly(d, target, seconds, stop):
     print("Height %d cm. Moving to %d cm." % (d.height / 10, target / 10))
     begin = shown = good = time.time()
     reached, moving = None, False
-    while reached is None or time.time() - reached < seconds:
+    # Turn in quarters with a pause after each: the drone only corrects sideways
+    # drift while it isn't being told to move.
+    quarters, done, resume, turning = turns * 4, 0, 0.0, None
+    while reached is None or done < quarters or time.time() - reached < seconds:
         check()
         now, error = time.time(), target - d.height
         if d.height >= MIN_READING:
@@ -226,12 +234,29 @@ def fly(d, target, seconds, stop):
         else:
             speed = max(-0.3, min(0.15, error / 1000)) if moving else 0
         d.ref(TAKEOFF)
-        d.climb(speed)
+        turn = 0
+        if reached and done < quarters and now >= resume:
+            if turning is None:
+                turning = now
+                if done == 0:
+                    first = d.turned
+                    print("Spinning.")
+            if abs(d.turned - first) >= 90 * (done + 1) - 5:
+                done, turning, resume = done + 1, None, now + 1
+                print("  turned %d degrees" % abs(d.turned - first))
+                if done == quarters:
+                    reached = now
+                    print("Holding for %d s." % seconds)
+            elif now - turning > 10:
+                raise Abort("it isn't turning as expected")
+            elif now - d.nav_time < 0.3:
+                turn = TURN_SPEED
+        d.move(speed, turn)
         d.tick()
         if reached is None:
             if abs(error) <= 80:
-                reached = now
-                print("Holding for %d s." % seconds)
+                reached, resume = now, now + 1.5
+                print("Steadying before the spin." if quarters else "Holding for %d s." % seconds)
             elif now - begin > 10:
                 raise Abort("it couldn't reach the target height")
         if now - shown > 1:
@@ -262,12 +287,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=limited(3, 30), default=5)
     ap.add_argument("--height", type=limited(25, 80), default=30, help="centimetres")
+    ap.add_argument("--spin", type=limited(1, 3), nargs="?", const=1, default=0,
+                    metavar="TURNS", help="full turns to make while hovering")
     ap.add_argument("--ip", default="192.168.1.1")
     a = ap.parse_args()
 
     d = Drone(a.ip)
     preflight(d)
     print("\nThis will FLY the drone: %d cm high for %d seconds." % (a.height, a.seconds))
+    if a.spin:
+        print("It will first spin %d full turn%s, taking about %d s."
+              % (a.spin, "s" if a.spin > 1 else "", a.spin * 16))
     print("Flat floor, 2 m clear all round, nobody near, nothing tied to the drone?")
     print("In the air: Enter or Ctrl+C lands. Ctrl+C twice cuts the motors (it drops).")
     print("There is no fail-safe on the drone: if the WiFi drops, it may stay in the air.")
@@ -286,7 +316,7 @@ def main():
     signal.signal(signal.SIGINT, on_ctrl_c)
     threading.Thread(target=on_enter, daemon=True).start()
     try:
-        fly(d, a.height * 10, a.seconds, stop)
+        fly(d, a.height * 10, a.seconds, a.spin, stop)
         print("Time's up. Landing.")
     except NoTakeoff as why:
         for _ in range(10):
